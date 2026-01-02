@@ -1,7 +1,7 @@
-// src/stats.rs
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use tabled::{Table, Tabled};
 
@@ -44,11 +44,13 @@ impl Computed {
     }
 
     pub fn top_winrate(&self, n: usize, min_matches: u32) -> Vec<(String, f64)> {
-        let players: HashSet<&String> = self
-            .wins
-            .keys()
-            .chain(self.losses.keys())
-            .collect::<HashSet<_>>();
+        let mut players: HashSet<&String> = HashSet::new();
+        for k in self.wins.keys() {
+            players.insert(k);
+        }
+        for k in self.losses.keys() {
+            players.insert(k);
+        }
 
         let mut v: Vec<(String, f64)> = players
             .into_iter()
@@ -64,10 +66,40 @@ impl Computed {
         v.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
         });
         v.truncate(n);
         v
+    }
+}
+
+pub fn discover_year_csvs(dir: &Path, start_year: i32, end_year: i32) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for year in start_year..=end_year {
+        let fname = format!("atp_matches_{year}.csv");
+        let p = dir.join(fname);
+        if p.exists() {
+            out.push(fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+    Ok(out)
+}
+
+pub fn compute_from_many_csvs(files: &[PathBuf]) -> Result<Computed> {
+    let mut out = Computed::default();
+    for f in files {
+        let part = compute_from_csv(f)
+            .with_context(|| format!("failed in file: {}", f.display()))?;
+        merge(&mut out, part);
+    }
+    Ok(out)
+}
+
+fn merge(dst: &mut Computed, src: Computed) {
+    for (k, v) in src.wins {
+        *dst.wins.entry(k).or_insert(0) += v;
+    }
+    for (k, v) in src.losses {
+        *dst.losses.entry(k).or_insert(0) += v;
     }
 }
 
@@ -98,12 +130,7 @@ pub fn compute_from_csv(path: &Path) -> Result<Computed> {
 }
 
 pub fn write_csvs(c: &Computed, out_dir: &PathBuf, top: usize, min_matches: u32) -> Result<()> {
-    write_pairs_i64(
-        out_dir.join("top_wins.csv"),
-        &c.top_wins(top),
-        "player",
-        "wins",
-    )?;
+    write_pairs_i64(out_dir.join("top_wins.csv"), &c.top_wins(top), "player", "wins")?;
     write_pairs_i64(
         out_dir.join("top_losses.csv"),
         &c.top_losses(top),
@@ -120,8 +147,8 @@ pub fn write_csvs(c: &Computed, out_dir: &PathBuf, top: usize, min_matches: u32)
 }
 
 fn write_pairs_i64(path: PathBuf, rows: &[(String, i64)], c1: &str, c2: &str) -> Result<()> {
-    let mut wtr = csv::Writer::from_path(&path)
-        .with_context(|| format!("failed to create: {}", path.display()))?;
+    let mut wtr =
+        csv::Writer::from_path(&path).with_context(|| format!("failed to create: {}", path.display()))?;
     wtr.write_record([c1, c2])?;
     for (p, v) in rows {
         wtr.write_record([p, &v.to_string()])?;
@@ -131,8 +158,8 @@ fn write_pairs_i64(path: PathBuf, rows: &[(String, i64)], c1: &str, c2: &str) ->
 }
 
 fn write_pairs_f64(path: PathBuf, rows: &[(String, f64)], c1: &str, c2: &str) -> Result<()> {
-    let mut wtr = csv::Writer::from_path(&path)
-        .with_context(|| format!("failed to create: {}", path.display()))?;
+    let mut wtr =
+        csv::Writer::from_path(&path).with_context(|| format!("failed to create: {}", path.display()))?;
     wtr.write_record([c1, c2])?;
     for (p, v) in rows {
         wtr.write_record([p, &format!("{:.4}", v)])?;
@@ -143,7 +170,7 @@ fn write_pairs_f64(path: PathBuf, rows: &[(String, f64)], c1: &str, c2: &str) ->
 
 fn top_n_map(m: &HashMap<String, u32>, n: usize) -> Vec<(String, i64)> {
     let mut v: Vec<(String, i64)> = m.iter().map(|(k, v)| (k.clone(), *v as i64)).collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    v.sort_by(|a, b| b.1.cmp(&a.1));
     v.truncate(n);
     v
 }

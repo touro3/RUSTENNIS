@@ -1,7 +1,5 @@
-// src/main.rs
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +7,7 @@ mod plot;
 mod stats;
 
 #[derive(Parser, Debug)]
-#[command(name = "rustennis", version, about = "ATP stats + plots (CSV + Plotters)")]
+#[command(name = "rustennis", version, about = "ATP stats + BI-style plots (Rust)")]
 struct Cli {
     #[command(subcommand)]
     cmd: Commands,
@@ -17,9 +15,9 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Produce top stats (wins, losses, winrate) from ATP matches CSV
+    /// Produce top stats (wins, losses, winrate) from ATP matches CSVs
     Stats {
-        /// Path to matches CSV (atp_matches_2023.csv etc)
+        /// Path to matches CSV (atp_matches_2023.csv) OR folder (data/tennis_atp_data)
         #[arg(long)]
         matches: PathBuf,
 
@@ -36,12 +34,8 @@ enum Commands {
         out_dir: PathBuf,
 
         /// Output format
-        #[arg(long, default_value_t = OutFormat::Both)]
+        #[arg(long, value_enum, default_value_t = OutFormat::Both)]
         format: OutFormat,
-
-        /// Print tables to stdout
-        #[arg(long, default_value_t = true)]
-        print: bool,
     },
 }
 
@@ -50,17 +44,6 @@ enum OutFormat {
     Csv,
     Png,
     Both,
-}
-
-impl fmt::Display for OutFormat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            OutFormat::Csv => "csv",
-            OutFormat::Png => "png",
-            OutFormat::Both => "both",
-        };
-        write!(f, "{s}")
-    }
 }
 
 fn main() -> Result<()> {
@@ -73,125 +56,89 @@ fn main() -> Result<()> {
             min_matches,
             out_dir,
             format,
-            print,
-        } => run_stats(matches, top, min_matches, out_dir, format, print)?,
+        } => run_stats(&matches, top, min_matches, &out_dir, format),
     }
-
-    Ok(())
 }
 
-fn run_stats(
-    matches: PathBuf,
-    top: usize,
-    min_matches: u32,
-    out_dir: PathBuf,
-    format: OutFormat,
-    print: bool,
-) -> Result<()> {
-    let matches_path = resolve_matches_path(&matches)?;
-    fs::create_dir_all(&out_dir).context("failed to create out-dir")?;
+fn run_stats(matches: &Path, top: usize, min_matches: u32, out_dir: &Path, format: OutFormat) -> Result<()> {
+    fs::create_dir_all(out_dir).context("failed to create out-dir")?;
 
-    let computed = stats::compute_from_csv(&matches_path)?;
-
-    if print {
-        stats::print_tables(&computed, top, min_matches);
+    // Accepts file or folder.
+    let input = fs::canonicalize(matches).unwrap_or_else(|_| matches.to_path_buf());
+    if !input.exists() {
+        return Err(anyhow!("matches path not found: {}", matches.display()));
     }
 
+    // If folder: load only atp_matches_1968..2023.csv
+    // If file: load that file
+    let files = if input.is_dir() {
+        stats::discover_year_csvs(&input, 1968, 2023)?
+    } else {
+        vec![input.clone()]
+    };
+
+    if files.is_empty() {
+        return Err(anyhow!(
+            "no match CSVs found. If passing a folder, expected files like atp_matches_1968.csv..atp_matches_2023.csv inside {}",
+            input.display()
+        ));
+    }
+
+    let computed = stats::compute_from_many_csvs(&files)
+        .with_context(|| format!("failed computing stats from {} input file(s)", files.len()))?;
+
+    stats::print_tables(&computed, top, min_matches);
+
+    // Write outputs depending on format
     match format {
         OutFormat::Csv => {
-            stats::write_csvs(&computed, &out_dir, top, min_matches)?;
+            stats::write_csvs(&computed, &out_dir.to_path_buf(), top, min_matches)?;
         }
         OutFormat::Png => {
-            write_plots(&computed, &out_dir, top, min_matches)?;
+            let out_png_wins = out_dir.join("top_wins.png");
+            let out_png_losses = out_dir.join("top_losses.png");
+            let out_png_wr = out_dir.join("top_winrate.png");
+
+            plot::write_all_plots(
+                &computed,
+                top,
+                min_matches,
+                &out_png_wins,
+                &out_png_losses,
+                &out_png_wr,
+            )?;
         }
         OutFormat::Both => {
-            stats::write_csvs(&computed, &out_dir, top, min_matches)?;
-            write_plots(&computed, &out_dir, top, min_matches)?;
+            stats::write_csvs(&computed, &out_dir.to_path_buf(), top, min_matches)?;
+
+            let out_png_wins = out_dir.join("top_wins.png");
+            let out_png_losses = out_dir.join("top_losses.png");
+            let out_png_wr = out_dir.join("top_winrate.png");
+
+            plot::write_all_plots(
+                &computed,
+                top,
+                min_matches,
+                &out_png_wins,
+                &out_png_losses,
+                &out_png_wr,
+            )?;
         }
     }
 
+    // Log final
     println!("\nOK");
-    println!("Matches: {}", matches_path.display());
+    if input.is_dir() {
+        println!("Matches: {} (folder aggregated: {} files)", input.display(), files.len());
+    } else {
+        println!("Matches: {}", input.display());
+    }
     println!("Out dir: {}", out_dir.display());
-    println!("Format:  {}", format);
+    println!("Format:  {:?}", format);
     println!("Files (when generated):");
     println!("  - top_wins.csv / top_wins.png");
     println!("  - top_losses.csv / top_losses.png");
     println!("  - top_winrate.csv / top_winrate.png");
-
-    Ok(())
-}
-
-/// Resolve paths like:
-/// - user passes data/atp_matches_2023.csv (wrong)
-/// - real location is data/tennis_atp_data/atp_matches_2023.csv
-fn resolve_matches_path(p: &Path) -> Result<PathBuf> {
-    if p.exists() {
-        return Ok(fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
-    }
-
-    if let Some(fname) = p.file_name() {
-        let hint = PathBuf::from("data/tennis_atp_data").join(fname);
-        if hint.exists() {
-            return Ok(fs::canonicalize(&hint).unwrap_or(hint));
-        }
-    }
-
-    Err(anyhow!(
-        "matches CSV not found: {} (also tried data/tennis_atp_data/<filename>)",
-        p.display()
-    ))
-}
-
-fn write_plots(
-    c: &stats::Computed,
-    out_dir: &Path,
-    top: usize,
-    min_matches: u32,
-) -> Result<()> {
-    let wins = c.top_wins(top);
-    let losses = c.top_losses(top);
-    let winrate = c.top_winrate(top, min_matches);
-
-    let out_png_wins = out_dir.join("top_wins.png");
-    let out_png_losses = out_dir.join("top_losses.png");
-    let out_png_wr = out_dir.join("top_winrate.png");
-
-    {
-        let categories: Vec<String> = wins.iter().map(|(p, _)| p.clone()).collect();
-        let values: Vec<i64> = wins.iter().map(|(_, v)| *v).collect();
-        plot::barh_i64(
-            &out_png_wins,
-            &format!("Top {top} Wins (min matches: {min_matches})"),
-            "Wins",
-            &categories,
-            &values,
-        )?;
-    }
-
-    {
-        let categories: Vec<String> = losses.iter().map(|(p, _)| p.clone()).collect();
-        let values: Vec<i64> = losses.iter().map(|(_, v)| *v).collect();
-        plot::barh_i64(
-            &out_png_losses,
-            &format!("Top {top} Losses (min matches: {min_matches})"),
-            "Losses",
-            &categories,
-            &values,
-        )?;
-    }
-
-    {
-        let categories: Vec<String> = winrate.iter().map(|(p, _)| p.clone()).collect();
-        let values: Vec<f64> = winrate.iter().map(|(_, v)| *v).collect();
-        plot::barh_f64_percent(
-            &out_png_wr,
-            &format!("Top {top} Win Rate (min matches: {min_matches})"),
-            "Win rate",
-            &categories,
-            &values,
-        )?;
-    }
 
     Ok(())
 }
